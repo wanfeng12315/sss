@@ -1,0 +1,196 @@
+#include<stdio.h>
+#include<stdint.h>
+#include<string.h>
+
+// SM3常量定义
+static const uint32_t IV[8] = {
+    0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600,
+    0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e
+};
+
+// 常量Tj
+uint32_t Tj(uint8_t j) {
+    if (j < 16)
+        return 0x79cc4519;
+    return 0x7a879d8a;
+}
+
+// 布尔函数FF
+uint32_t FF(uint32_t X, uint32_t Y, uint32_t Z, uint8_t j) {
+    if (j < 16)
+        return X ^ Y ^ Z;
+    return (X & Y) | (X & Z) | (Y & Z);
+}
+
+// 布尔函数GG
+uint32_t GG(uint32_t X, uint32_t Y, uint32_t Z, uint8_t j) {
+    if (j < 16)
+        return X ^ Y ^ Z;
+    return (X & Y) | ((~X) & Z);
+}
+
+// 循环左移
+uint32_t RL(uint32_t a, uint8_t k) {
+    k %= 32;
+    return ((a << k) & 0xFFFFFFFF) | ((a >> (32 - k)) & 0xFFFFFFFF);
+}
+
+// 置换函数P0
+uint32_t P0(uint32_t X) {
+    return X ^ RL(X, 9) ^ RL(X, 17);
+}
+
+// 置换函数P1
+uint32_t P1(uint32_t X) {
+    return X ^ RL(X, 15) ^ RL(X, 23);
+}
+
+// 处理一个512位数据块
+void sm3_one_block(uint32_t *hash, const uint32_t *block) {
+    uint32_t W[68], W1[64];
+    uint32_t A = hash[0], B = hash[1], C = hash[2], D = hash[3];
+    uint32_t E = hash[4], F = hash[5], G = hash[6], H = hash[7];
+    uint32_t SS1, SS2, TT1, TT2;
+    uint8_t j;
+
+    // 消息扩展
+    for (j = 0; j < 16; j++) {
+        W[j] = block[j];
+    }
+    for (j = 16; j < 68; j++) {
+        W[j] = P1(W[j-16] ^ W[j-9] ^ RL(W[j-3], 15)) ^ RL(W[j-13], 7) ^ W[j-6];
+    }
+    for (j = 0; j < 64; j++) {
+        W1[j] = W[j] ^ W[j+4];
+    }
+
+    // 压缩函数
+    for (j = 0; j < 64; j++) {
+        SS1 = RL((RL(A, 12) + E + RL(Tj(j), j)) & 0xFFFFFFFF, 7);
+        SS2 = SS1 ^ RL(A, 12);
+        TT1 = (FF(A, B, C, j) + D + SS2 + W1[j]) & 0xFFFFFFFF;
+        TT2 = (GG(E, F, G, j) + H + SS1 + W[j]) & 0xFFFFFFFF;
+        D = C;
+        C = RL(B, 9);
+        B = A;
+        A = TT1;
+        H = G;
+        G = RL(F, 19);
+        F = E;
+        E = P0(TT2);
+    }
+
+    // 迭代更新
+    hash[0] ^= A;
+    hash[1] ^= B;
+    hash[2] ^= C;
+    hash[3] ^= D;
+    hash[4] ^= E;
+    hash[5] ^= F;
+    hash[6] ^= G;
+    hash[7] ^= H;
+}
+
+// 字节转大端32位字
+static uint32_t bytes_to_word(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] << 24 |
+           (uint32_t)bytes[1] << 16 |
+           (uint32_t)bytes[2] << 8  |
+           (uint32_t)bytes[3];
+}
+
+// 计算SM3哈希
+void sm3_get_hash(const uint8_t *src, uint32_t *hash, uint32_t len) {
+    uint8_t block[64];
+    uint32_t temp_block[16];
+    uint32_t i, last_block_len;
+    uint64_t bit_len;
+
+    // 初始化哈希值
+    memcpy(hash, IV, 8 * sizeof(uint32_t));
+
+    // 处理完整的数据块
+    for (i = 0; i + 64 <= len; i += 64) {
+        for (int j = 0; j < 16; j++) {
+            temp_block[j] = bytes_to_word(src + i + j * 4);
+        }
+        sm3_one_block(hash, temp_block);
+    }
+
+    // 处理最后一个不完整块
+    last_block_len = len - i;
+    memset(block, 0, 64);
+    memcpy(block, src + i, last_block_len);
+    block[last_block_len] = 0x80; // 填充10000000
+
+    if (last_block_len < 56) {
+        // 直接填充长度信息
+        bit_len = (uint64_t)len * 8;
+        block[56] = (bit_len >> 56) & 0xFF;
+        block[57] = (bit_len >> 48) & 0xFF;
+        block[58] = (bit_len >> 40) & 0xFF;
+        block[59] = (bit_len >> 32) & 0xFF;
+        block[60] = (bit_len >> 24) & 0xFF;
+        block[61] = (bit_len >> 16) & 0xFF;
+        block[62] = (bit_len >> 8) & 0xFF;
+        block[63] = bit_len & 0xFF;
+
+        for (int j = 0; j < 16; j++) {
+            temp_block[j] = bytes_to_word(block + j * 4);
+        }
+        sm3_one_block(hash, temp_block);
+    } else {
+        // 先处理当前块，再补充长度块
+        for (int j = 0; j < 16; j++) {
+            temp_block[j] = bytes_to_word(block + j * 4);
+        }
+        sm3_one_block(hash, temp_block);
+
+        memset(block, 0, 64);
+        bit_len = (uint64_t)len * 8;
+        block[56] = (bit_len >> 56) & 0xFF;
+        block[57] = (bit_len >> 48) & 0xFF;
+        block[58] = (bit_len >> 40) & 0xFF;
+        block[59] = (bit_len >> 32) & 0xFF;
+        block[60] = (bit_len >> 24) & 0xFF;
+        block[61] = (bit_len >> 16) & 0xFF;
+        block[62] = (bit_len >> 8) & 0xFF;
+        block[63] = bit_len & 0xFF;
+
+        for (int j = 0; j < 16; j++) {
+            temp_block[j] = bytes_to_word(block + j * 4);
+        }
+        sm3_one_block(hash, temp_block);
+    }
+}
+
+// 主函数：支持用户输入字符串
+int main() {
+    uint8_t input_str[4096]; // 缓冲区，支持最长4095字符输入
+    uint32_t hash[8];
+    uint32_t str_len;
+
+    // 提示用户输入
+    printf("请输入要计算SM3哈希的字符串：");
+    fgets((char *)input_str, sizeof(input_str), stdin); // 读取输入（含空格）
+
+    // 处理换行符：fgets会读取回车，替换为字符串结束符
+    str_len = strlen((char *)input_str);
+    if (str_len > 0 && input_str[str_len - 1] == '\n') {
+        input_str[str_len - 1] = '\0';
+        str_len--;
+    }
+
+    // 计算SM3哈希
+    sm3_get_hash(input_str, hash, str_len);
+
+    // 输出结果
+    printf("输入字符串：\"%s\"\n", input_str);
+    printf("SM3 哈希值：");
+    for (int i = 0; i < 8; i++) {
+        printf("%08x", hash[i]);
+    }
+    printf("\n");
+
+    return 0;
+}
